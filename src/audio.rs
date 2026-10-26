@@ -9,6 +9,10 @@
 //! A small watchdog reconnects automatically if the live stream drops (network
 //! blip, server hiccup, decoder giving up) with an exponential backoff, and
 //! reports outages to the UI via [`AppEvent`].
+//!
+//! The audio output is released on pause and reopened on resume (or whenever
+//! CoreAudio reports it dead): after a long sleep the original output stream
+//! can be gone, and its real-time callback never runs again.
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,15 +20,14 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use rodio::{Decoder, DeviceSinkBuilder, Player};
+use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player};
 
 use crate::model::AppEvent;
 
 /// Commands accepted by the audio thread.
 ///
-/// Pause / resume are explicit (not a toggle): `rodio::Player::clear()` pauses
-/// the player as a side effect, so the player's own `is_paused()` cannot be
-/// used to infer what the *user* wants.
+/// Pause / resume are explicit (not a toggle): the audio thread keeps track of
+/// what the *user* wants, independently of the output's state.
 pub enum AudioCmd {
     /// Stops playback and starts the live stream (Icecast URL). Also used to
     /// resume: reconnecting resyncs audio with the live edge.
@@ -49,6 +52,9 @@ const PREBUFFER: usize = 96 * 1024;
 const PREBUFFER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Capacity of the chunk queue (~1 MiB, ~45 s); TCP backpressure beyond that.
 const QUEUE_CHUNKS: usize = 256;
+/// With the buffer drained, how long the decoder waits for new data before the
+/// stream is declared dead (a socket killed by sleep never errors out).
+const STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Starts the audio thread and returns the command sender. `events` is used to
 /// report stream outages / recovery to the UI.
@@ -63,7 +69,10 @@ pub fn spawn(events: Sender<AppEvent>) -> Sender<AudioCmd> {
 
 /// HTTP agent for the stream: a connect timeout so a dead network fails fast
 /// (enabling a quick reconnect), but deliberately NO read/global timeout — the
-/// live stream must stay open indefinitely.
+/// live stream must stay open indefinitely. That includes `recv_response`:
+/// ureq also applies it to the body, which would cut the stream every time it
+/// expires. Waiting for the headers is bounded by the prebuffer instead, the
+/// request being made by the fetch thread.
 fn http() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(8)))
@@ -72,10 +81,36 @@ fn http() -> ureq::Agent {
         .new_agent()
 }
 
+/// An open audio output and the player feeding it.
+struct Output {
+    /// Keeps the CoreAudio stream alive; dropping it releases the device.
+    sink: MixerDeviceSink,
+    player: Player,
+}
+
+/// Opens the current default output device. `lost` is set by CoreAudio's error
+/// callback when that output dies (device gone, stream invalidated by sleep).
+fn open_output(lost: &Arc<AtomicBool>) -> Result<Output, rodio::DeviceSinkError> {
+    lost.store(false, Ordering::SeqCst);
+    let flag = lost.clone();
+    let mut sink = DeviceSinkBuilder::from_default_device()?
+        .with_error_callback(move |e| {
+            eprintln!("audio: output error: {e}");
+            flag.store(true, Ordering::SeqCst);
+        })
+        .open_sink_or_fallback()?;
+    sink.log_on_drop(false);
+    let player = Player::connect_new(sink.mixer());
+    player.set_volume(1.0);
+    Ok(Output { sink, player })
+}
+
 /// Mutable state of the audio thread, shared between the command handler and
 /// the watchdog.
 struct Session {
-    player: Player,
+    /// `None` while paused: the output is only held while playing.
+    output: Option<Output>,
+    output_lost: Arc<AtomicBool>,
     agent: ureq::Agent,
     /// Set to `true` by `StreamReader` when the underlying HTTP stream ends or
     /// errors, so the watchdog knows to reconnect.
@@ -92,19 +127,18 @@ struct Session {
 }
 
 fn run(rx: Receiver<AudioCmd>, events: Sender<AppEvent>) {
-    let handle = match DeviceSinkBuilder::open_default_sink() {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("audio: no audio output: {e}");
-            let _ = events.send(AppEvent::AudioUnavailable);
-            return;
-        }
-    };
-    let player = Player::connect_new(handle.mixer());
-    player.set_volume(1.0);
+    // Probe the output once at startup so a machine without any audio device
+    // gets a clear message; the output itself is opened on first play.
+    let output_lost = Arc::new(AtomicBool::new(false));
+    if let Err(e) = open_output(&output_lost) {
+        eprintln!("audio: no audio output: {e}");
+        let _ = events.send(AppEvent::AudioUnavailable);
+        return;
+    }
 
     let mut s = Session {
-        player,
+        output: None,
+        output_lost,
         agent: http(),
         ended: Arc::new(AtomicBool::new(false)),
         current_url: None,
@@ -125,7 +159,7 @@ fn run(rx: Receiver<AudioCmd>, events: Sender<AppEvent>) {
             }
             Ok(AudioCmd::Pause) => {
                 s.should_play = false;
-                s.player.pause();
+                s.output = None;
             }
             Err(RecvTimeoutError::Timeout) => s.watchdog(),
             Err(RecvTimeoutError::Disconnected) => return,
@@ -139,12 +173,15 @@ impl Session {
     /// `ended` covers HTTP EOF / I/O errors seen by our reader. `empty()`
     /// covers the decoder giving up on its own (e.g. lost ADTS sync): rodio's
     /// symphonia decoder ends the source on non-recoverable errors without
-    /// our reader ever seeing a failure.
+    /// our reader ever seeing a failure. `output_lost` covers the audio output
+    /// itself dying.
     fn watchdog(&mut self) {
         if !self.should_play {
             return;
         }
-        let dropped = self.ended.load(Ordering::SeqCst) || self.player.empty();
+        let dropped = self.ended.load(Ordering::SeqCst)
+            || self.output_lost.load(Ordering::SeqCst)
+            || self.output.as_ref().is_none_or(|o| o.player.empty());
         if !dropped || Instant::now() < self.next_retry {
             return;
         }
@@ -155,10 +192,13 @@ impl Session {
 
     /// (Re)connects to the live stream and updates the outage state, emitting an
     /// `AppEvent` only on transitions (offline ↔ online).
+    ///
+    /// The previous stream is dropped with its `Player` rather than with
+    /// `Player::clear()`, which blocks until the output's callback acknowledges
+    /// it — forever if the output died during sleep.
     fn connect(&mut self, url: &str) {
-        self.player.clear();
         self.ended.store(false, Ordering::SeqCst);
-        match play_stream(&self.agent, &self.player, url, self.ended.clone()) {
+        match self.start(url) {
             Ok(()) => {
                 self.backoff = BACKOFF_MIN;
                 if self.offline {
@@ -168,7 +208,7 @@ impl Session {
             }
             Err(e) => {
                 eprintln!(
-                    "audio: cannot open stream ({url}): {e}, retrying in {:?}",
+                    "audio: cannot start stream ({url}): {e}, retrying in {:?}",
                     self.backoff
                 );
                 // Leave `ended` set so the watchdog keeps retrying (with backoff).
@@ -184,17 +224,37 @@ impl Session {
     }
 }
 
+impl Session {
+    /// Fresh `Player` on a live output (reopened if missing or dead), then the
+    /// stream on it.
+    fn start(&mut self, url: &str) -> Result<(), Box<dyn std::error::Error>> {
+        let output = match self.output.take() {
+            Some(o) if !self.output_lost.load(Ordering::SeqCst) => {
+                let player = Player::connect_new(o.sink.mixer());
+                player.set_volume(1.0);
+                Output { player, ..o }
+            }
+            _ => open_output(&self.output_lost)?,
+        };
+        let output = self.output.insert(output);
+        play_stream(&self.agent, &output.player, url, self.ended.clone())
+    }
+}
+
 fn play_stream(
     agent: &ureq::Agent,
     player: &Player,
     url: &str,
     ended: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let reader = agent.get(url).call()?.into_body().into_reader();
     let (tx, rx) = mpsc::sync_channel(QUEUE_CHUNKS);
+    let (agent, url) = (agent.clone(), url.to_string());
     std::thread::Builder::new()
         .name("audio-fetch".into())
-        .spawn(move || fetch(reader, tx))?;
+        .spawn(move || match agent.get(&url).call() {
+            Ok(resp) => fetch(resp.into_body().into_reader(), tx),
+            Err(e) => eprintln!("audio: request failed: {e}"),
+        })?;
 
     // Prebuffer: fill the jitter margin before handing the stream to rodio.
     let mut stream = StreamReader {
@@ -208,11 +268,13 @@ fn play_stream(
         let left = deadline.saturating_duration_since(Instant::now());
         match stream.rx.get_mut().unwrap().recv_timeout(left) {
             Ok(c) => stream.chunk.extend_from_slice(&c),
-            Err(RecvTimeoutError::Timeout) => break,
+            Err(RecvTimeoutError::Timeout) if stream.chunk.is_empty() => {
+                return Err("no data from the stream".into());
+            }
             Err(RecvTimeoutError::Disconnected) if stream.chunk.is_empty() => {
                 return Err("stream ended before any data".into());
             }
-            Err(RecvTimeoutError::Disconnected) => break,
+            Err(_) => break,
         }
     }
 
@@ -223,14 +285,13 @@ fn play_stream(
         .with_seekable(false)
         .build()?;
     player.append(decoder);
-    // `clear()` (called before every connect) pauses the player: un-pause.
-    player.play();
     Ok(())
 }
 
 /// Fetch thread: pumps the HTTP stream into the chunk queue. Exits on EOF /
 /// read error (dropping `tx` signals the end to the reader), or as soon as the
-/// reader is dropped (`clear()` on reconnect / station change).
+/// reader is dropped (its `Player` replaced on reconnect / station change, or
+/// the output released on pause).
 fn fetch(mut reader: impl Read, tx: SyncSender<Vec<u8>>) {
     loop {
         let mut buf = vec![0; CHUNK];
@@ -253,9 +314,10 @@ fn fetch(mut reader: impl Read, tx: SyncSender<Vec<u8>>) {
 
 /// Adapts the buffered stream (read-only) to the decoder's `Read + Seek`
 /// interface. Reads are served from memory; they only block if the buffer has
-/// fully drained. The stream is infinite and non-rewindable: `seek` fails
-/// (non-seekable decoder). End-of-stream flips `ended` so the audio thread
-/// reconnects.
+/// fully drained, and for at most `STALL_TIMEOUT` since they run inside the
+/// output's real-time callback. The stream is infinite and non-rewindable:
+/// `seek` fails (non-seekable decoder). End-of-stream or a stall flips `ended`
+/// so the audio thread reconnects.
 struct StreamReader {
     /// In a `Mutex` only to make the reader `Sync` (rodio requires it); always
     /// accessed through `get_mut`, so never actually locked.
@@ -268,12 +330,15 @@ struct StreamReader {
 impl Read for StreamReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.pos == self.chunk.len() {
-            match self.rx.get_mut().unwrap().recv() {
+            match self.rx.get_mut().unwrap().recv_timeout(STALL_TIMEOUT) {
                 Ok(c) => {
                     self.chunk = c;
                     self.pos = 0;
                 }
-                Err(_) => {
+                Err(e) => {
+                    if e == RecvTimeoutError::Timeout {
+                        eprintln!("audio: no data for {STALL_TIMEOUT:?}, stream stalled");
+                    }
                     self.ended.store(true, Ordering::SeqCst);
                     return Ok(0);
                 }
