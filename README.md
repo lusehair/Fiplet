@@ -44,7 +44,11 @@ API key needed — plus a local **like**.
   it, **double-click** it to **remove** it.
 - **⧉ Copy** the current track ("Artist — Title") to the clipboard.
 - **Remembers the last station** and reopens on it.
-- **Auto-reconnects** if the live stream drops, with an *"offline"* hint.
+- **Auto-reconnects** if the live stream drops, usually without an audible
+  gap, with an *"offline"* hint if it lasts.
+- **Follows the system's audio output**: headphones, speakers, USB…
+- Optional **YouTube Music sync**: the likes also go to your Radio France account
+  and to a playlist, through a server of yours ([see below](#youtube-music-optional)).
 - Optional **launch at login** (stays silent when opened automatically at
   startup — it only auto-plays when you open it yourself).
 - **English or French** interface, following the system language.
@@ -110,9 +114,21 @@ it, the pre-roll would come back but playback would keep working.
 Note that **resuming after a pause reconnects to the live edge** so audio and
 track info stay in sync.
 
-If the stream drops (network blip, server hiccup), the app **reconnects to the
-live edge automatically** (with an exponential backoff, 2 s → 30 s) and shows an
-*"offline — reconnecting…"* hint until it is back.
+## When something goes wrong
+
+About 4 s of audio are buffered, which is all the server sends in advance.
+
+- **The stream breaks** (or goes silent for 3 s): the app reconnects to the live
+  edge while the buffer is still playing, so it usually goes unnoticed. If the
+  sound has to stop, it shows *"offline — reconnecting…"* and keeps trying, with
+  an exponential backoff (2 s → 15 s).
+- **The audio output changes** (headphones connected or switched off, USB device
+  plugged in…): the sound follows the output selected in macOS. Without any
+  output, the app waits for one.
+- **The Mac wakes up**: the app reconnects right away.
+- **Anything else** that stops the sound for 6 s has everything rebuilt.
+- **`likes.json` or `settings.json` is damaged**: it is set aside as
+  `*.corrupt-<date>.json` in the same folder, never overwritten.
 
 ## ♥ Like
 
@@ -123,6 +139,34 @@ deletes, so you can't remove a favorite by accident, and the menu stays open.
 
 The **⧉** button copies the current track ("Artist — Title", or just the title)
 to the clipboard.
+
+## YouTube Music (optional)
+
+When it is built with `./bundle.sh -ytmusic`, the app also sends each like to a
+**fip-server** that you host. The server adds the track to the favorites of your
+**Radio France account**, then to a **YouTube Music playlist**. A build without
+this option contains none of it.
+
+Settings then has two more fields:
+
+- **YouTube Music server**: its IP (`192.168.1.50`, on port 3000 unless you add
+  another one) or a full URL (`https://fip.example.org`). Use HTTPS for a server on
+  the Internet: over HTTP, the token can be read on the way.
+- **Server token**: the `API_KEY` of the server, if it has one.
+
+**Save** then keeps the window open, and tells whether the server can be used: its
+address, the token, and its Radio France and YouTube Music sessions.
+
+- Likes are always saved in `likes.json` first, whatever the state of the server.
+- When a like cannot be sent, "Favorites" shows a **⚠** and why. If the server is
+  unreachable, the app tries again for about 20 minutes. Later would be useless: the
+  server finds the track on a page that only lists the last ten of the station.
+- Clicking **♥** (or **✓**) again sends the current track again.
+- Removing a favorite only removes it from this Mac, neither from the Radio France
+  account nor from the playlist.
+- macOS 15 and later ask for access to the **local network** the first time. If it
+  was denied, a server at home stays "unreachable" until you allow FIP in System
+  Settings → Privacy & Security → Local Network.
 
 ## Requirements
 
@@ -144,7 +188,7 @@ Or build it yourself:
 ```bash
 cargo run --release
 # or build the app bundle:
-./bundle.sh
+./bundle.sh             # or, with YouTube Music: ./bundle.sh -ytmusic
 open "FIP.app"        # or: cp -r "FIP.app" /Applications/
 ```
 
@@ -162,7 +206,8 @@ bundle whose checksum matches the one published with the release.
 The key entered in Settings is persisted in
 `~/Library/Application Support/fip-menubar-light/settings.json` (owner-only
 permissions, written atomically). It is sent to the API in the `x-token`
-header, never in a URL. Likes are stored in `likes.json` in the same folder.
+header, never in a URL. The address and the token of the fip-server, if any, are
+in the same file. Likes are stored in `likes.json` in the same folder.
 
 ## Architecture
 
@@ -171,17 +216,21 @@ header, never in a URL. Likes are stored in `likes.json` in the same folder.
 | `src/main.rs` | entry point: `ui::run()` |
 | `src/ui.rs` | native AppKit interface (`NSStatusItem` + `NSMenu`, Stations/Favorites submenus) |
 | `src/i18n.rs` | UI strings: English, or French when the system language is French |
-| `src/audio.rs` | live AAC stream decoded internally (`ureq` + symphonia → rodio), with auto-reconnect |
+| `src/audio.rs` | live AAC stream decoded internally (`ureq` + symphonia → rodio), with recovery from network and output failures |
 | `src/metadata.rs` | now-playing poller: `livemeta` (no key) → GraphQL fallback (key); cover from radiofrance.fr, iTunes fallback |
 | `src/likes.rs` | local likes: add / remove (writes `likes.json`) |
-| `src/config.rs` | API token + last station + `settings.json` |
+| `src/server.rs` | likes sent to a fip-server (`ytmusic` feature, set by `./bundle.sh -ytmusic`) |
+| `src/config.rs` | API token + last station + fip-server + `settings.json` |
 | `src/stations.rs` | table of the 13 stations (stream URL, GraphQL enum, `livemeta` id) |
 | `src/model.rs` | shared types |
 
-Two worker threads (audio, metadata); their `AppEvent`s are drained by an
-`NSTimer` on the main thread (registered in the common run-loop modes so the
-mini-player keeps updating while the menu is open). No async runtime, no
-subprocess.
+Two long-lived worker threads (audio, metadata), plus one per stream connection,
+cover download and like sent to a server. Each `AppEvent` they send wakes the main thread
+through the main dispatch queue (serviced in the common run-loop modes, so the
+mini-player keeps updating while the menu is open): nothing polls, and the UI
+never wakes up on its own. No async runtime, no subprocess. `src/audio.rs`
+explains how playback recovers; its tests run it against a fake server and a
+fake output that fail in every way listed above.
 
 Development: `cargo fmt`, `cargo test`, `cargo clippy --all-targets -- -D warnings`;
 the same checks run in CI (`.github/workflows/ci.yml`), and tagging `vX.Y.Z`

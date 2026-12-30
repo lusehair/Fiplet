@@ -1,13 +1,16 @@
 //! Native macOS interface (light version): a menu-bar icon that opens a menu —
 //! mini-player (radio name + gear ⚙, cover art, title, artist, play/pause), a
-//! "Radios" submenu, and Quit. Settings: API key only.
+//! "Radios" submenu, and Quit. Settings: API key, plus the fip-server in builds
+//! that use one.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use block2::RcBlock;
+use dispatch2::{DispatchQueue, MainThreadBound};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, ProtocolObject};
 use objc2::{
@@ -18,11 +21,11 @@ use objc2_app_kit::{
     NSButton, NSControlStateValueOff, NSControlStateValueOn, NSImage, NSImageScaling, NSImageView,
     NSMenu, NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSSecureTextField, NSStatusBar,
     NSStatusItem, NSTextAlignment, NSTextField, NSVariableStatusItemLength, NSView, NSWindow,
-    NSWindowStyleMask,
+    NSWindowStyleMask, NSWorkspace, NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
     NSData, NSDictionary, NSNotification, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRect,
-    NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
+    NSSize, NSString,
 };
 use objc2_media_player::{
     MPMediaItemArtwork, MPMediaItemPropertyArtist, MPMediaItemPropertyArtwork,
@@ -31,12 +34,13 @@ use objc2_media_player::{
 };
 use objc2_service_management::{SMAppService, SMAppServiceStatus};
 
-use crate::audio::{self, AudioCmd};
+use crate::audio::{self, Audio, AudioCmd};
 use crate::config;
 use crate::i18n::tr;
 use crate::likes::{self, Like};
 use crate::metadata::{self, MetaCmd};
-use crate::model::{AppEvent, NowPlaying};
+use crate::model::{AppEvent, EventSender, NowPlaying};
+use crate::server;
 use crate::stations::STATIONS;
 
 const W: f64 = 300.0;
@@ -46,19 +50,88 @@ const FAV_ROW_H: f64 = 26.0;
 /// Two clicks on the same favorite within this delay count as a double-click.
 const FAV_DOUBLE_CLICK: Duration = Duration::from_millis(600);
 
+/// Everything the mini-player and Now Playing show: events change the state,
+/// [`Controller::render`] displays it.
 struct State {
     current_station: usize,
     paused: bool,
-    /// Last resolved track, used to feed Now Playing (Control Center).
-    now: Option<NowPlaying>,
+    info: TrackInfo,
+    /// Why nothing can be heard, if so. Takes precedence over the track.
+    trouble: Option<Trouble>,
     /// Current cover art, mirrored to Now Playing (Control Center / lock screen).
     artwork: Option<Retained<NSImage>>,
+    /// Why the likes don't reach the server, as of the last exchange with it.
+    server_error: Option<server::Error>,
+}
+
+/// What is known about the current track.
+enum TrackInfo {
+    /// Nothing was asked yet.
+    Blank,
+    Loading,
+    /// No track (spoken programme), or no way to know.
+    Unknown,
+    Track(NowPlaying),
+    ApiError {
+        unauthorized: bool,
+    },
+}
+
+enum Trouble {
+    Offline,
+    NoOutput,
+}
+
+impl State {
+    fn track(&self) -> Option<&NowPlaying> {
+        match &self.info {
+            TrackInfo::Track(np) => Some(np),
+            _ => None,
+        }
+    }
+
+    /// Whether news about `station` are still relevant.
+    fn follows(&self, station: usize) -> bool {
+        !self.paused && station == self.current_station
+    }
+
+    /// Title and artist lines of the mini-player.
+    fn lines(&self) -> (&str, &str) {
+        match (&self.trouble, &self.info) {
+            (Some(Trouble::Offline), _) if !self.paused => (
+                tr("Hors ligne — reconnexion…", "Offline — reconnecting…"),
+                "",
+            ),
+            (Some(Trouble::NoOutput), _) if !self.paused => {
+                (tr("Sortie audio indisponible", "No audio output"), "")
+            }
+            (_, TrackInfo::Track(np)) if np.artist.is_empty() => (&np.title, "—"),
+            (_, TrackInfo::Track(np)) => (&np.title, &np.artist),
+            (_, TrackInfo::Loading) if !self.paused => (tr("Chargement…", "Loading…"), ""),
+            (_, TrackInfo::Blank | TrackInfo::Loading) => ("", ""),
+            (_, TrackInfo::Unknown) => ("—", ""),
+            (_, TrackInfo::ApiError { unauthorized: true }) => (
+                tr("Clé API invalide — voir ⚙", "Invalid API key — see ⚙"),
+                "",
+            ),
+            (_, TrackInfo::ApiError { .. }) => (tr("Erreur API", "API error"), ""),
+        }
+    }
+}
+
+/// Part of the Settings window about the fip-server.
+struct ServerFields {
+    address: Retained<NSTextField>,
+    token: Retained<NSSecureTextField>,
+    /// Whether the server can be used.
+    status: Retained<NSTextField>,
 }
 
 struct Ivars {
     state: RefCell<State>,
     events_rx: Receiver<AppEvent>,
-    audio_tx: Sender<AudioCmd>,
+    events_tx: EventSender,
+    audio: Audio,
     meta_tx: Sender<MetaCmd>,
     name: Retained<NSTextField>,
     title: Retained<NSTextField>,
@@ -76,6 +149,10 @@ struct Ivars {
     status_item: Retained<NSStatusItem>,
     settings_window: Retained<NSWindow>,
     token_field: Retained<NSSecureTextField>,
+    /// Only in builds that use a server.
+    server_fields: Option<ServerFields>,
+    /// Number of the last server check: the results of the others are outdated.
+    server_check: Cell<u32>,
     login_item_checkbox: Retained<NSButton>,
     mtm: MainThreadMarker,
 }
@@ -144,25 +221,39 @@ define_class!(
         #[unsafe(method(saveSettings:))]
         fn save_settings(&self, _sender: Option<&AnyObject>) {
             let iv = self.ivars();
-            let settings = config::Settings {
+            let mut settings = config::Settings {
                 token: iv.token_field.stringValue().to_string(),
                 // Preserve the persisted last station rather than resetting it.
                 ..config::load_settings()
             };
-            if let Err(e) = config::save_settings(&settings) {
-                eprintln!("settings: failed to save: {e}");
+            if let Some(fields) = &iv.server_fields {
+                settings.server_address = fields.address.stringValue().to_string();
+                settings.server_token = fields.token.stringValue().to_string();
             }
-            iv.settings_window.close();
+            if let Err(e) = config::save_settings(&settings) {
+                // Leave the window open: closing it would look like a success.
+                log!("settings: failed to save: {e}");
+                return;
+            }
+            // With a server, the window stays open to tell whether it answers.
+            if !self.check_server() {
+                iv.settings_window.close();
+            }
             // The key may have just been entered or removed: re-poll so FIP
             // Cultes / the GraphQL fallback pick it up right away.
-            let station = iv.state.borrow().current_station;
-            self.refresh_meta(station);
+            if !iv.state.borrow().paused {
+                self.refresh_meta();
+            }
         }
 
-        #[unsafe(method(tick:))]
-        fn tick(&self, _timer: Option<&AnyObject>) {
-            while let Ok(ev) = self.ivars().events_rx.try_recv() {
-                self.handle_event(ev);
+        /// The Mac woke up. The connection is dead, the output may have changed
+        /// and the track has: start afresh instead of waiting to notice.
+        #[unsafe(method(systemDidWake:))]
+        fn system_did_wake(&self, _notification: &NSNotification) {
+            let iv = self.ivars();
+            iv.audio.send(AudioCmd::Restart);
+            if !iv.state.borrow().paused {
+                self.refresh_meta();
             }
         }
 
@@ -198,11 +289,25 @@ impl Controller {
         unsafe { msg_send![super(this), init] }
     }
 
+    /// Handles every event queued by the worker threads. Runs on the main
+    /// thread, dispatched by `wake_main` right after each event is sent.
+    fn drain_events(&self) {
+        while let Ok(ev) = self.ivars().events_rx.try_recv() {
+            self.handle_event(ev);
+        }
+    }
+
     /// Pre-fills and shows the Settings window (used by the gear ⚙ and by the
     /// onboarding flow on first launch).
     fn show_settings(&self) {
         let iv = self.ivars();
         iv.token_field.setStringValue(&s(&config::api_token()));
+        if let Some(fields) = &iv.server_fields {
+            let settings = config::load_settings();
+            fields.address.setStringValue(&s(&settings.server_address));
+            fields.token.setStringValue(&s(&settings.server_token));
+            self.check_server();
+        }
         iv.login_item_checkbox.setState(if login_item_enabled() {
             NSControlStateValueOn
         } else {
@@ -219,6 +324,34 @@ impl Controller {
         iv.settings_window.orderFrontRegardless();
     }
 
+    /// Starts checking the server, whose state is then shown in Settings. False
+    /// if there is none.
+    fn check_server(&self) -> bool {
+        let iv = self.ivars();
+        let Some(fields) = &iv.server_fields else {
+            return false;
+        };
+        let id = iv.server_check.get() + 1;
+        iv.server_check.set(id);
+        let configured = server::is_configured();
+        if configured {
+            server::check(id, iv.events_tx.clone());
+        } else {
+            self.set_server_error(None);
+        }
+        fields.status.setStringValue(&s(if configured {
+            tr("Connexion au serveur…", "Connecting to the server…")
+        } else {
+            ""
+        }));
+        configured
+    }
+
+    fn set_server_error(&self, error: Option<server::Error>) {
+        self.ivars().state.borrow_mut().server_error = error;
+        self.refresh_fav_title(likes::all().len());
+    }
+
     fn play_station(&self, i: usize) {
         // Remember the user's choice so the next launch reopens on this station.
         config::save_last_station(i);
@@ -233,31 +366,41 @@ impl Controller {
         {
             let mut st = iv.state.borrow_mut();
             st.current_station = i;
-            st.paused = !play;
-            st.now = None;
+            st.info = TrackInfo::Blank;
             // Drop the previous station's cover too, or Now Playing would keep
             // publishing it under the new station's name.
             st.artwork = None;
         }
         self.update_station_check();
-        self.refresh_like_button();
-        iv.name.setStringValue(&s(STATIONS[i].name));
-        iv.artist.setStringValue(&s(""));
-        iv.cover.setHidden(true);
-        iv.cover.setImage(None);
-        iv.play_btn.setTitle(&s(if play { "⏸" } else { "▶" }));
         if play {
-            let _ = iv
-                .audio_tx
-                .send(AudioCmd::PlayStream(STATIONS[i].stream_url.to_string()));
-            self.refresh_meta(i);
+            self.start_playing();
         } else {
-            // Paused (e.g. login-item launch): don't poll the API for events the
-            // UI would ignore anyway, and don't show a misleading "Loading…".
-            let _ = iv.meta_tx.send(MetaCmd::Pause);
-            iv.title.setStringValue(&s(""));
+            self.stop_playing();
         }
-        self.update_now_playing();
+    }
+
+    /// (Re)connects to the live edge of the current station: audio and track.
+    fn start_playing(&self) {
+        let iv = self.ivars();
+        let station = {
+            let mut st = iv.state.borrow_mut();
+            st.paused = false;
+            st.trouble = None;
+            &STATIONS[st.current_station]
+        };
+        iv.audio
+            .send(AudioCmd::PlayStream(station.stream_url.to_string()));
+        self.refresh_meta();
+    }
+
+    /// Stops the audio, and the polling with it: its events would be ignored.
+    fn stop_playing(&self) {
+        let iv = self.ivars();
+        iv.state.borrow_mut().paused = true;
+        iv.audio.send(AudioCmd::Pause);
+        let _ = iv.meta_tx.send(MetaCmd::Pause);
+        self.refresh_like_button();
+        self.render();
     }
 
     /// Registers or unregisters the app as a macOS login item, following the
@@ -280,7 +423,7 @@ impl Controller {
                 }
             }
             Err(e) => {
-                eprintln!("launch at login: failed: {e}");
+                log!("launch at login: failed: {e}");
                 // Reflect the actual system state rather than the failed click.
                 iv.login_item_checkbox.setState(if login_item_enabled() {
                     NSControlStateValueOn
@@ -304,10 +447,11 @@ impl Controller {
         }
     }
 
-    /// Adds the current track to favorites (like without download).
+    /// Adds the current track to favorites (like without download), and sends it
+    /// to the server if there is one.
     fn like_current(&self) {
         let iv = self.ivars();
-        let np = iv.state.borrow().now.clone();
+        let np = iv.state.borrow().track().cloned();
         let Some(np) = np else { return };
         match likes::add(&np) {
             Ok(Some(_)) => {
@@ -315,15 +459,20 @@ impl Controller {
                 iv.like_btn.setTitle(&s("✓"));
             }
             Ok(None) => {}
-            Err(e) => eprintln!("likes: failed to save: {e}"),
+            Err(e) => {
+                log!("likes: failed to save: {e}");
+                return;
+            }
         }
+        // Even if it was already saved: the server may not have it.
+        server::send_like(np, iv.events_tx.clone());
     }
 
     /// Copies the current track ("Artist — Title", or just the title) to the
     /// clipboard. No-op if no track is resolved.
     fn copy_current(&self) {
-        let now = self.ivars().state.borrow().now.clone();
-        let Some(np) = now else { return };
+        let np = self.ivars().state.borrow().track().cloned();
+        let Some(np) = np else { return };
         if np.title.is_empty() {
             return;
         }
@@ -376,11 +525,13 @@ impl Controller {
             }
         }
 
-        iv.fav_item.setTitle(&s(&format!(
-            "{} ({})",
-            tr("Favoris", "Favorites"),
-            favs.len()
-        )));
+        self.refresh_fav_title(favs.len());
+    }
+
+    fn refresh_fav_title(&self, count: usize) {
+        let iv = self.ivars();
+        let title = fav_title(count, iv.state.borrow().server_error.as_ref());
+        iv.fav_item.setTitle(&s(&title));
     }
 
     /// Handles a click on a favorite row. A single click copies the favorite
@@ -399,6 +550,8 @@ impl Controller {
             *self.ivars().last_fav_click.borrow_mut() = None;
             likes::remove_by_key(&like.key());
             self.rebuild_fav_menu();
+            // It may be the current track, which is no longer liked.
+            self.refresh_like_button();
         } else {
             *self.ivars().last_fav_click.borrow_mut() = Some((tag, now));
             copy_to_clipboard(&fav_text(&like));
@@ -408,8 +561,8 @@ impl Controller {
     /// Updates the ♥ button state based on availability and the track's status.
     fn refresh_like_button(&self) {
         let iv = self.ivars();
-        let now = iv.state.borrow().now.clone();
-        match now {
+        let np = iv.state.borrow().track().cloned();
+        match np {
             Some(np) => {
                 iv.like_btn.setEnabled(true);
                 iv.like_btn
@@ -422,13 +575,20 @@ impl Controller {
         }
     }
 
-    /// (Re)starts track polling for `station`. No API key is required: the
-    /// poller uses the public `livemeta` API, and the key (if any) for FIP
-    /// Cultes and as a fallback.
-    fn refresh_meta(&self, station: usize) {
+    /// (Re)starts track polling for the current station. No API key is
+    /// required: the poller uses the public `livemeta` API, and the key (if
+    /// any) for FIP Cultes and as a fallback.
+    fn refresh_meta(&self) {
         let iv = self.ivars();
+        let station = {
+            let mut st = iv.state.borrow_mut();
+            st.info = TrackInfo::Loading;
+            st.artwork = None;
+            st.current_station
+        };
         let _ = iv.meta_tx.send(MetaCmd::Switch(station));
-        iv.title.setStringValue(&s(tr("Chargement…", "Loading…")));
+        self.refresh_like_button();
+        self.render();
     }
 
     fn toggle_pause(&self) {
@@ -439,76 +599,39 @@ impl Controller {
     /// Pauses or resumes playback; no-op if already in the requested state
     /// (so a stray "pause" from Control Center never starts playback).
     fn set_paused(&self, paused: bool) {
-        let iv = self.ivars();
-        // Release the RefCell borrow before any AppKit call.
-        let station = {
-            let mut st = iv.state.borrow_mut();
-            if st.paused == paused {
-                return;
-            }
-            st.paused = paused;
-            st.current_station
-        };
-        if paused {
-            let _ = iv.audio_tx.send(AudioCmd::Pause);
-            let _ = iv.meta_tx.send(MetaCmd::Pause);
-            iv.play_btn.setTitle(&s("▶"));
-        } else {
-            // Resume: reconnect to the live stream to resync audio and track.
-            let _ = iv.audio_tx.send(AudioCmd::PlayStream(
-                STATIONS[station].stream_url.to_string(),
-            ));
-            iv.play_btn.setTitle(&s("⏸"));
-            self.refresh_meta(station);
+        if self.ivars().state.borrow().paused == paused {
+            return;
         }
-        self.update_now_playing();
+        if paused {
+            self.stop_playing();
+        } else {
+            self.start_playing();
+        }
     }
 
     fn handle_event(&self, ev: AppEvent) {
         let iv = self.ivars();
         match ev {
             AppEvent::NowPlaying(np) => {
-                let show = {
-                    let st = iv.state.borrow();
-                    !st.paused && np.station_index == st.current_station
-                };
-                if show {
-                    iv.name.setStringValue(&s(STATIONS[np.station_index].name));
-                    iv.title.setStringValue(&s(&np.title));
-                    iv.artist.setStringValue(&s(if np.artist.is_empty() {
-                        "—"
-                    } else {
-                        &np.artist
-                    }));
-                    iv.cover.setHidden(true);
-                    iv.cover.setImage(None);
-                    {
-                        let mut st = iv.state.borrow_mut();
-                        st.now = Some(np);
-                        // The old cover must not linger in Control Center if
-                        // no artwork is found for the new track.
-                        st.artwork = None;
-                    }
+                let mut st = iv.state.borrow_mut();
+                let same = |t: &NowPlaying| t.dedup_key() == np.dedup_key();
+                if st.follows(np.station_index) && !st.track().is_some_and(same) {
+                    st.info = TrackInfo::Track(np);
+                    // The old cover must not linger if none is found for the
+                    // new track.
+                    st.artwork = None;
+                    drop(st);
                     self.refresh_like_button();
-                    self.update_now_playing();
+                    self.render();
                 }
             }
             AppEvent::MetadataCleared { station_index } => {
-                if station_index == iv.state.borrow().current_station {
-                    iv.name.setStringValue(&s(STATIONS[station_index].name));
-                    iv.title.setStringValue(&s("—"));
-                    iv.artist.setStringValue(&s(""));
-                    iv.cover.setHidden(true);
-                    iv.cover.setImage(None);
-                    {
-                        let mut st = iv.state.borrow_mut();
-                        st.now = None;
-                        st.artwork = None;
-                    }
-                    self.refresh_like_button();
-                    self.update_now_playing();
-                }
+                self.no_track(station_index, TrackInfo::Unknown);
             }
+            AppEvent::ApiError {
+                station_index,
+                unauthorized,
+            } => self.no_track(station_index, TrackInfo::ApiError { unauthorized }),
             AppEvent::Cover {
                 station_index,
                 key,
@@ -520,52 +643,40 @@ impl Controller {
                 let matches = {
                     let st = iv.state.borrow();
                     station_index == st.current_station
-                        && st.now.as_ref().map(|np| np.dedup_key()) == Some(key)
+                        && st.track().map(|np| np.dedup_key()) == Some(key)
                 };
                 if matches {
                     let data = NSData::with_bytes(&jpeg);
                     if let Some(img) = NSImage::initWithData(iv.mtm.alloc(), &data) {
-                        iv.cover.setImage(Some(&img));
-                        iv.cover.setHidden(false);
                         iv.state.borrow_mut().artwork = Some(img);
-                        // Publish the artwork to Control Center / the lock screen.
-                        self.update_now_playing();
+                        self.render();
                     }
                 }
             }
-            AppEvent::StreamOffline => {
-                if !iv.state.borrow().paused {
-                    iv.title.setStringValue(&s(tr(
-                        "Hors ligne — reconnexion…",
-                        "Offline — reconnecting…",
-                    )));
-                    iv.artist.setStringValue(&s(""));
-                }
-            }
+            AppEvent::StreamOffline => self.set_trouble(Trouble::Offline),
+            AppEvent::AudioUnavailable => self.set_trouble(Trouble::NoOutput),
             AppEvent::StreamOnline => {
-                // Reconnected: restore the normal track display for the station.
-                let station = iv.state.borrow().current_station;
-                self.refresh_meta(station);
-            }
-            AppEvent::ApiError {
-                unauthorized,
-                detail,
-            } => {
-                eprintln!("metadata: {detail}");
-                if !iv.state.borrow().paused {
-                    iv.title.setStringValue(&s(if unauthorized {
-                        tr("Clé API invalide — voir ⚙", "Invalid API key — see ⚙")
-                    } else {
-                        tr("Erreur API", "API error")
-                    }));
-                    iv.artist.setStringValue(&s(""));
+                let recovered = {
+                    let mut st = iv.state.borrow_mut();
+                    st.trouble.take().is_some() && !st.paused
+                };
+                // Back after an outage: the track has probably changed.
+                if recovered {
+                    self.refresh_meta();
                 }
             }
-            AppEvent::AudioUnavailable => {
-                iv.title
-                    .setStringValue(&s(tr("Sortie audio indisponible", "No audio output")));
-                iv.artist.setStringValue(&s(""));
-                iv.play_btn.setEnabled(false);
+            AppEvent::LikeSent(result) => self.set_server_error(result.err()),
+            AppEvent::ServerChecked { id, result } => {
+                if let Some(fields) = &iv.server_fields
+                    && id == iv.server_check.get()
+                {
+                    let status = match &result {
+                        Ok(()) => tr("✓ Connecté au serveur", "✓ Connected to the server").into(),
+                        Err(e) => format!("⚠ {e}"),
+                    };
+                    fields.status.setStringValue(&s(&status));
+                    self.set_server_error(result.err());
+                }
             }
             AppEvent::MediaPlayPause => self.toggle_pause(),
             AppEvent::MediaPlay => self.set_paused(false),
@@ -587,6 +698,49 @@ impl Controller {
         }
     }
 
+    /// The poller has no track to show for `station`.
+    fn no_track(&self, station: usize, info: TrackInfo) {
+        {
+            let mut st = self.ivars().state.borrow_mut();
+            if !st.follows(station) {
+                return;
+            }
+            st.info = info;
+            st.artwork = None;
+        }
+        self.refresh_like_button();
+        self.render();
+    }
+
+    fn set_trouble(&self, trouble: Trouble) {
+        self.ivars().state.borrow_mut().trouble = Some(trouble);
+        self.render();
+    }
+
+    /// Displays the state in the mini-player and in Now Playing.
+    fn render(&self) {
+        let iv = self.ivars();
+        // Release the RefCell borrow before any AppKit call.
+        let (title, artist, station, artwork, paused) = {
+            let st = iv.state.borrow();
+            let (title, artist) = st.lines();
+            (
+                s(title),
+                s(artist),
+                &STATIONS[st.current_station],
+                st.artwork.clone(),
+                st.paused,
+            )
+        };
+        iv.name.setStringValue(&s(station.name));
+        iv.title.setStringValue(&title);
+        iv.artist.setStringValue(&artist);
+        iv.cover.setImage(artwork.as_deref());
+        iv.cover.setHidden(artwork.is_none());
+        iv.play_btn.setTitle(&s(if paused { "▶" } else { "⏸" }));
+        self.update_now_playing();
+    }
+
     /// Publishes the current state to `MPNowPlayingInfoCenter` (title/artist +
     /// play/pause state). Required so macOS routes the media keys to the app and
     /// shows the info in Control Center.
@@ -594,7 +748,7 @@ impl Controller {
         let iv = self.ivars();
         let (title, artist, paused, artwork_img) = {
             let st = iv.state.borrow();
-            let (title, artist) = match &st.now {
+            let (title, artist) = match st.track() {
                 Some(np) => (np.title.clone(), np.artist.clone()),
                 None => (STATIONS[st.current_station].name.to_string(), String::new()),
             };
@@ -634,16 +788,37 @@ impl Controller {
     }
 }
 
+/// The controller, reachable from any thread (dereferenced on the main
+/// thread only) so worker threads can wake it.
+static CONTROLLER: OnceLock<MainThreadBound<Retained<Controller>>> = OnceLock::new();
+
+/// Wakes the main thread to handle the events queued by the worker threads.
+/// Dispatched on the main queue, which the run loop services in its common
+/// modes — including while a menu is open, exactly when the user is looking
+/// at the mini-player. Replaces polling: the app never wakes up on its own.
+fn wake_main() {
+    DispatchQueue::main().exec_async(|| {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        if let Some(controller) = CONTROLLER.get() {
+            controller.get(mtm).drain_events();
+        }
+    });
+}
+
 /// Starts the native application (does not return).
 pub fn run() {
     let mtm = MainThreadMarker::new().expect("ui::run must be called on the main thread");
     let app = NSApplication::sharedApplication(mtm);
     app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+    app.setMainMenu(Some(&edit_menu(mtm)));
 
-    let (events_tx, events_rx) = mpsc::channel::<AppEvent>();
+    let (tx, events_rx) = mpsc::channel::<AppEvent>();
+    let events_tx = EventSender::new(tx, wake_main);
     // Restore the last station the user was on (0/FIP by default).
     let start_station = config::last_station().min(STATIONS.len().saturating_sub(1));
-    let audio_tx = audio::spawn(events_tx.clone());
+    let audio = audio::spawn(events_tx.clone());
     let meta_tx = metadata::spawn(events_tx.clone(), start_station);
 
     // Views (flipped coordinates: Y measured from the top).
@@ -671,7 +846,7 @@ pub fn run() {
     }
     content.addSubview(&cover);
 
-    let (settings_window, token_field, login_item_checkbox, save_btn) = build_settings_window(mtm);
+    let settings = build_settings_window(mtm);
 
     let status_item =
         NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
@@ -743,12 +918,15 @@ pub fn run() {
         Ivars {
             state: RefCell::new(State {
                 current_station: start_station,
-                paused: false,
-                now: None,
+                paused: true,
+                info: TrackInfo::Blank,
+                trouble: None,
                 artwork: None,
+                server_error: None,
             }),
             events_rx,
-            audio_tx,
+            events_tx: events_tx.clone(),
+            audio,
             meta_tx,
             name,
             title,
@@ -761,9 +939,11 @@ pub fn run() {
             fav_item,
             last_fav_click: RefCell::new(None),
             status_item,
-            settings_window,
-            token_field,
-            login_item_checkbox,
+            settings_window: settings.window,
+            token_field: settings.token_field,
+            server_fields: settings.server_fields,
+            server_check: Cell::new(0),
+            login_item_checkbox: settings.login_item_checkbox,
             mtm,
         },
     );
@@ -786,25 +966,16 @@ pub fn run() {
             gear.setAction(Some(sel!(openSettings:)));
             copy_btn.setTarget(Some(target));
             copy_btn.setAction(Some(sel!(copyTrack:)));
-            save_btn.setTarget(Some(target));
-            save_btn.setAction(Some(sel!(saveSettings:)));
+            settings.save_btn.setTarget(Some(target));
+            settings.save_btn.setAction(Some(sel!(saveSettings:)));
             iv.login_item_checkbox.setTarget(Some(target));
             iv.login_item_checkbox
                 .setAction(Some(sel!(toggleLoginItem:)));
-            // `scheduledTimer…` would only fire in the default run-loop mode,
-            // i.e. NOT while a menu is open (event-tracking mode) — exactly
-            // when the user is looking at the mini-player. Register it in the
-            // common modes so track/cover/offline updates keep flowing.
-            let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
-                0.25,
-                target,
-                sel!(tick:),
-                None,
-                true,
-            );
-            NSRunLoop::mainRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
         }
     }
+    // From here on, `wake_main` can reach the controller: events queued by
+    // the worker threads are handled as soon as they are sent.
+    let _ = CONTROLLER.set(MainThreadBound::new(controller.clone(), mtm));
 
     controller.rebuild_fav_menu();
     // Select the default station but stay paused for now. Whether we actually
@@ -820,7 +991,18 @@ pub fn run() {
     }
 
     // Hardware media keys + Control Center.
-    crate::media_keys::install(events_tx.clone());
+    crate::media_keys::install(events_tx);
+
+    unsafe {
+        NSWorkspace::sharedWorkspace()
+            .notificationCenter()
+            .addObserver_selector_name_object(
+                &controller,
+                sel!(systemDidWake:),
+                Some(NSWorkspaceDidWakeNotification),
+                None,
+            );
+    }
 
     // The controller is the app delegate so it receives applicationDidFinishLaunching:
     // (see above). NSApplication does not retain its delegate, but `controller`
@@ -831,16 +1013,19 @@ pub fn run() {
     drop(controller);
 }
 
-fn build_settings_window(
-    mtm: MainThreadMarker,
-) -> (
-    Retained<NSWindow>,
-    Retained<NSSecureTextField>,
-    Retained<NSButton>,
-    Retained<NSButton>,
-) {
+struct SettingsWindow {
+    window: Retained<NSWindow>,
+    token_field: Retained<NSSecureTextField>,
+    server_fields: Option<ServerFields>,
+    login_item_checkbox: Retained<NSButton>,
+    save_btn: Retained<NSButton>,
+}
+
+fn build_settings_window(mtm: MainThreadMarker) -> SettingsWindow {
     let sw = 440.0;
-    let sh = 144.0;
+    // Height taken by the server fields, between the API key and the checkbox.
+    let extra = if server::ENABLED { 156.0 } else { 0.0 };
+    let sh = 144.0 + extra;
     let content: Retained<FlippedView> =
         unsafe { msg_send![mtm.alloc::<FlippedView>(), initWithFrame: rect(0.0, 0.0, sw, sh)] };
 
@@ -862,11 +1047,11 @@ fn build_settings_window(
             mtm,
         )
     };
-    login_item_checkbox.setFrame(rect(20.0, 68.0, 400.0, 22.0));
+    login_item_checkbox.setFrame(rect(20.0, 68.0 + extra, 400.0, 22.0));
     let save_btn = make_button(
         mtm,
         tr("Enregistrer", "Save"),
-        rect(330.0, 104.0, 90.0, 30.0),
+        rect(330.0, 104.0 + extra, 90.0, 30.0),
     );
     // Enter saves (default button), instead of silently doing nothing.
     save_btn.setKeyEquivalent(&s("\r"));
@@ -879,6 +1064,7 @@ fn build_settings_window(
     ] {
         content.addSubview(v);
     }
+    let server_fields = server::ENABLED.then(|| build_server_fields(mtm, &content));
 
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -896,7 +1082,73 @@ fn build_settings_window(
     window.setTitle(&s(tr("Paramètres", "Settings")));
     window.setContentView(Some(&content));
     window.center();
-    (window, token_field, login_item_checkbox, save_btn)
+    SettingsWindow {
+        window,
+        token_field,
+        server_fields,
+        login_item_checkbox,
+        save_btn,
+    }
+}
+
+fn build_server_fields(mtm: MainThreadMarker, content: &NSView) -> ServerFields {
+    let address_label = make_left_label(
+        mtm,
+        tr(
+            "Serveur YouTube Music (IP ou URL) :",
+            "YouTube Music server (IP or URL):",
+        ),
+        rect(20.0, 74.0, 400.0, 18.0),
+    );
+    let address = NSTextField::textFieldWithString(&s(""), mtm);
+    address.setFrame(rect(20.0, 96.0, 400.0, 24.0));
+    address.setPlaceholderString(Some(&s("192.168.1.50")));
+    let token_label = make_left_label(
+        mtm,
+        tr("Token du serveur :", "Server token:"),
+        rect(20.0, 130.0, 400.0, 18.0),
+    );
+    let token = NSSecureTextField::initWithFrame(mtm.alloc(), rect(20.0, 152.0, 400.0, 24.0));
+    // Two lines: network errors can be long.
+    let status = NSTextField::wrappingLabelWithString(&s(""), mtm);
+    status.setFrame(rect(20.0, 182.0, 400.0, 34.0));
+    for v in [
+        content_child(&address_label),
+        content_child(&address),
+        content_child(&token_label),
+        content_child(&token),
+        content_child(&status),
+    ] {
+        content.addSubview(v);
+    }
+    ServerFields {
+        address,
+        token,
+        status,
+    }
+}
+
+/// Never displayed, as the app has no menu bar, but it is what makes ⌘V and the
+/// like work in the Settings window.
+fn edit_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
+    let edit = NSMenu::new(mtm);
+    for (title, action, key) in [
+        ("Cut", sel!(cut:), "x"),
+        ("Copy", sel!(copy:), "c"),
+        ("Paste", sel!(paste:), "v"),
+        ("Select All", sel!(selectAll:), "a"),
+    ] {
+        let item = NSMenuItem::new(mtm);
+        item.setTitle(&s(title));
+        unsafe { item.setAction(Some(action)) };
+        item.setKeyEquivalent(&s(key));
+        edit.addItem(&item);
+    }
+    let edit_item = NSMenuItem::new(mtm);
+    edit_item.setSubmenu(Some(&edit));
+    let main_menu = NSMenu::new(mtm);
+    main_menu.addItem(&edit_item);
+    main_menu
 }
 
 /// True if the app is currently registered as a macOS login item.
@@ -1012,6 +1264,15 @@ fn track_text(artist: &str, title: &str) -> String {
     }
 }
 
+/// Title of the "Favorites" submenu, with what keeps them from the server if so.
+fn fav_title(count: usize, server_error: Option<&server::Error>) -> String {
+    let title = format!("{} ({count})", tr("Favoris", "Favorites"));
+    match server_error {
+        Some(e) => format!("{title} — ⚠ {}", e.summary()),
+        None => title,
+    }
+}
+
 fn fav_text(like: &Like) -> String {
     track_text(&like.artist, &like.title)
 }
@@ -1021,4 +1282,74 @@ fn copy_to_clipboard(text: &str) {
     let pb = NSPasteboard::generalPasteboard();
     pb.clearContents();
     unsafe { pb.setString_forType(&s(text), NSPasteboardTypeString) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn playing(info: TrackInfo) -> State {
+        State {
+            current_station: 2,
+            paused: false,
+            info,
+            trouble: None,
+            artwork: None,
+            server_error: None,
+        }
+    }
+
+    fn track(title: &str, artist: &str) -> TrackInfo {
+        TrackInfo::Track(NowPlaying {
+            title: title.into(),
+            artist: artist.into(),
+            ..NowPlaying::default()
+        })
+    }
+
+    #[test]
+    fn trouble_hides_the_track_until_it_is_over() {
+        let mut st = playing(track("So What", "Miles Davis"));
+        assert_eq!(st.lines(), ("So What", "Miles Davis"));
+        st.trouble = Some(Trouble::Offline);
+        let offline = st.lines().0.to_string();
+        assert_ne!(offline, "So What");
+        // The track may change in the meantime: still offline.
+        st.info = track("Nica's Tempo", "");
+        assert_eq!(st.lines(), (offline.as_str(), ""));
+        st.trouble = Some(Trouble::NoOutput);
+        assert_ne!(st.lines().0, offline);
+        st.trouble = None;
+        assert_eq!(st.lines(), ("Nica's Tempo", "—"));
+    }
+
+    #[test]
+    fn nothing_is_pending_while_paused() {
+        let mut st = playing(TrackInfo::Loading);
+        assert_ne!(st.lines().0, "");
+        st.paused = true;
+        assert_eq!(st.lines(), ("", ""));
+        st.trouble = Some(Trouble::Offline);
+        assert_eq!(st.lines(), ("", ""));
+        st.info = track("So What", "Miles Davis");
+        assert_eq!(st.lines(), ("So What", "Miles Davis"));
+    }
+
+    #[test]
+    fn the_favorites_tell_when_the_server_does_not_get_them() {
+        let normal = fav_title(3, None);
+        assert!(normal.ends_with("(3)"));
+        let failed = fav_title(3, Some(&server::Error::Unreachable("timeout".into())));
+        assert!(failed.starts_with(&normal) && failed.contains('⚠'));
+        // The details are for the Settings window.
+        assert!(!failed.contains("timeout"));
+    }
+
+    #[test]
+    fn only_news_about_the_current_station_matter() {
+        let mut st = playing(TrackInfo::Loading);
+        assert!(st.follows(2) && !st.follows(3));
+        st.paused = true;
+        assert!(!st.follows(2));
+    }
 }

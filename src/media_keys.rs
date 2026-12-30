@@ -8,23 +8,22 @@
 //!
 //! The handlers may run **off the main thread**: they therefore ONLY push an
 //! [`AppEvent`] onto the existing channel. All the actual processing (state
-//! mutation + AppKit) happens later in `tick:`, on the main thread.
+//! mutation + AppKit) happens later, on the main thread.
 
 use std::ptr::NonNull;
-use std::sync::mpsc::Sender;
 
 use block2::RcBlock;
 use objc2_media_player::{
     MPRemoteCommand, MPRemoteCommandCenter, MPRemoteCommandEvent, MPRemoteCommandHandlerStatus,
 };
 
-use crate::model::AppEvent;
+use crate::model::{AppEvent, EventSender};
 
 /// Registers the media key handlers. To be called once from `run()`, on the
 /// main thread. The center, blocks and tokens are retained by
 /// MediaPlayer.framework and deliberately leaked (the app never exits cleanly,
 /// `run()` does not return).
-pub fn install(tx: Sender<AppEvent>) {
+pub fn install(tx: EventSender) {
     let center = unsafe { MPRemoteCommandCenter::sharedCommandCenter() };
     unsafe {
         register(&center.togglePlayPauseCommand(), tx.clone(), || {
@@ -45,11 +44,11 @@ pub fn install(tx: Sender<AppEvent>) {
 
 /// Attaches a handler to a remote command. `make` builds the `AppEvent` to
 /// emit (a constructor because `AppEvent` is not `Clone`).
-fn register(cmd: &MPRemoteCommand, tx: Sender<AppEvent>, make: fn() -> AppEvent) {
+fn register(cmd: &MPRemoteCommand, tx: EventSender, make: fn() -> AppEvent) {
     unsafe { cmd.setEnabled(true) };
     let handler = RcBlock::new(move |_ev: NonNull<MPRemoteCommandEvent>| {
         // This block may run off the main thread: we only touch the channel.
-        let _ = tx.send(make());
+        tx.send(make());
         MPRemoteCommandHandlerStatus::Success
     });
     let token = unsafe { cmd.addTargetWithHandler(&handler) };

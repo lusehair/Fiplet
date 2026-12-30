@@ -2,8 +2,18 @@
 //!
 //! *Light* version: listen to the 13 FIP webradios with display of the current
 //! track via the Radio France open API, plus a local like (display only). No
-//! downloads, no local playback, no third-party services. An independent project
-//! from `fip-menubar` (the full version).
+//! downloads, no local playback, no third-party services, unless it is built to
+//! also send the likes to a fip-server. An independent project from
+//! `fip-menubar` (the full version).
+
+/// `eprintln!`, except that it cannot panic: the terminal the app was started
+/// from may be gone, and losing a message must not take a thread down.
+macro_rules! log {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
 
 mod audio;
 mod config;
@@ -12,6 +22,7 @@ mod likes;
 mod media_keys;
 mod metadata;
 mod model;
+mod server;
 mod stations;
 mod ui;
 

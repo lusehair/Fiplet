@@ -2,8 +2,6 @@
 //! Unlike the full version, there are no downloads: the list is used only for
 //! display (the "Favorites" submenu).
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use serde::{Deserialize, Serialize};
 
 use crate::config;
@@ -14,9 +12,12 @@ use crate::stations::STATIONS;
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Like {
     pub title: String,
+    #[serde(default)]
     pub artist: String,
+    #[serde(default)]
     pub station: String,
     /// Like date (Unix timestamp, in seconds).
+    #[serde(default)]
     pub liked_at_unix: i64,
 }
 
@@ -29,10 +30,16 @@ impl Like {
 
 /// Loads all likes (empty list if missing or unreadable).
 pub fn all() -> Vec<Like> {
-    std::fs::read(config::likes_json_path())
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default()
+    load().unwrap_or_else(|e| {
+        log!("likes: failed to read: {e}");
+        Vec::new()
+    })
+}
+
+/// Loads the likes in order to modify them. On error they may still exist:
+/// saving anything would lose them.
+fn load() -> std::io::Result<Vec<Like>> {
+    Ok(config::read_json(&config::likes_json_path())?.unwrap_or_default())
 }
 
 /// True if this track is already liked (deduplication on (artist, title)).
@@ -47,7 +54,7 @@ pub fn add(np: &NowPlaying) -> std::io::Result<Option<Like>> {
     if np.title.is_empty() {
         return Ok(None);
     }
-    let mut likes = all();
+    let mut likes = load()?;
     let key = np.dedup_key();
     if likes.iter().any(|l| l.key() == key) {
         return Ok(None);
@@ -60,7 +67,7 @@ pub fn add(np: &NowPlaying) -> std::io::Result<Option<Like>> {
             .get(np.station_index)
             .map(|s| s.name.to_string())
             .unwrap_or_default(),
-        liked_at_unix: now_secs(),
+        liked_at_unix: config::now_secs(),
     };
     likes.push(like.clone());
     save(&likes)?;
@@ -70,30 +77,24 @@ pub fn add(np: &NowPlaying) -> std::io::Result<Option<Like>> {
 /// Removes the liked track matching `key` (case-insensitive artist/title).
 /// Returns true if something was removed.
 pub fn remove_by_key(key: &TrackKey) -> bool {
-    let mut likes = all();
-    let before = likes.len();
-    likes.retain(|l| &l.key() != key);
-    if likes.len() != before {
-        if let Err(e) = save(&likes) {
-            eprintln!("likes: failed to remove: {e}");
-            return false;
+    let removed = load().and_then(|mut likes| {
+        let before = likes.len();
+        likes.retain(|l| &l.key() != key);
+        let found = likes.len() != before;
+        if found {
+            save(&likes)?;
         }
-        true
-    } else {
+        Ok(found)
+    });
+    removed.unwrap_or_else(|e| {
+        log!("likes: failed to remove: {e}");
         false
-    }
+    })
 }
 
 fn save(likes: &[Like]) -> std::io::Result<()> {
     let json = serde_json::to_vec_pretty(likes)?;
     config::write_atomic(&config::likes_json_path(), &json)
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 #[cfg(test)]

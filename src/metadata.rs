@@ -9,18 +9,21 @@
 //!    `livemeta` does not serve, and as a fallback whenever `livemeta` fails.
 
 use std::fmt;
+use std::panic::catch_unwind;
 use std::sync::OnceLock;
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde::Deserialize;
 
 use crate::config;
-use crate::model::{AppEvent, NowPlaying};
+use crate::model::{AppEvent, EventSender, NowPlaying, TrackKey};
 use crate::stations::STATIONS;
 
 /// Poll interval when the API gives no usable `end` (spoken program, error).
 const FALLBACK_POLL: Duration = Duration::from_secs(25);
+/// Poll interval after a first network failure, often a mere blip.
+const FIRST_RETRY: Duration = Duration::from_secs(5);
 /// Poll interval after the API rejected the request (bad key): no point
 /// hammering it, but keep checking in case the key gets fixed server-side.
 const API_ERROR_POLL: Duration = Duration::from_secs(60);
@@ -79,7 +82,7 @@ pub enum MetaCmd {
 }
 
 /// Starts the metadata thread following the `initial` station.
-pub fn spawn(events: Sender<AppEvent>, initial: usize) -> Sender<MetaCmd> {
+pub fn spawn(events: EventSender, initial: usize) -> Sender<MetaCmd> {
     let (tx, rx) = mpsc::channel();
     std::thread::Builder::new()
         .name("metadata".into())
@@ -88,86 +91,142 @@ pub fn spawn(events: Sender<AppEvent>, initial: usize) -> Sender<MetaCmd> {
     tx
 }
 
-fn run(events: Sender<AppEvent>, initial: usize, rx: mpsc::Receiver<MetaCmd>) {
-    let mut station = initial;
-    let mut last_key: Option<(String, String)> = None;
-    // Starts paused: track display is only enabled by the UI (via Switch) once
-    // the user has entered the API key.
+fn run(events: EventSender, mut station: usize, rx: mpsc::Receiver<MetaCmd>) {
+    // Starts paused: the UI starts the polling (via Switch) with playback.
     let mut paused = true;
+    let mut wait = Duration::ZERO;
+    let mut poller = Poller::default();
 
     loop {
-        if paused {
-            match rx.recv() {
-                Ok(MetaCmd::Switch(s)) => {
-                    station = s;
-                    last_key = None;
-                    paused = false;
-                }
-                Ok(MetaCmd::Pause) => {}
-                Err(_) => return,
-            }
-            continue;
-        }
-
-        let wait = match fetch_live(station) {
-            Ok(Some((np, end))) => {
-                let key = np.dedup_key();
-                let is_new = last_key.as_ref() != Some(&key);
-                if is_new {
-                    last_key = Some(key.clone());
-                    let events2 = events.clone();
-                    let title = np.title.clone();
-                    let artist = np.artist.clone();
-                    let cover_url = np.cover_url.clone();
-                    let si = np.station_index;
-                    std::thread::spawn(move || {
-                        let jpeg = cover_url
-                            .as_deref()
-                            .and_then(fetch_bytes)
-                            .or_else(|| fetch_cover(&artist, &title));
-                        if let Some(jpeg) = jpeg {
-                            let _ = events2.send(AppEvent::Cover {
-                                station_index: si,
-                                key,
-                                jpeg,
-                            });
-                        }
-                    });
-                }
-                let _ = events.send(AppEvent::NowPlaying(np));
-                poll_delay(end, now_secs())
-            }
-            Ok(None) => {
-                last_key = None;
-                let _ = events.send(AppEvent::MetadataCleared {
-                    station_index: station,
-                });
-                FALLBACK_POLL
-            }
-            Err(e @ (LiveError::Unauthorized(_) | LiveError::Graphql(_))) => {
-                eprintln!("metadata: {e}");
-                last_key = None;
-                let _ = events.send(AppEvent::ApiError {
-                    unauthorized: matches!(e, LiveError::Unauthorized(_)),
-                    detail: e.to_string(),
-                });
-                API_ERROR_POLL
-            }
-            Err(e) => {
-                eprintln!("metadata: {e}");
-                FALLBACK_POLL
-            }
+        let cmd = if paused {
+            rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            rx.recv_timeout(wait)
         };
-
-        match rx.recv_timeout(wait) {
+        match cmd {
             Ok(MetaCmd::Switch(s)) => {
                 station = s;
-                last_key = None;
+                paused = false;
+                poller = Poller::default();
+                // Poll now, unless the user has already moved on.
+                wait = Duration::ZERO;
+                continue;
             }
-            Ok(MetaCmd::Pause) => paused = true,
+            Ok(MetaCmd::Pause) => {
+                paused = true;
+                continue;
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
+
+        // A panic in a dependency must not end the polling for good.
+        let result = catch_unwind(|| fetch_live(station))
+            .unwrap_or_else(|_| Err(LiveError::Other("internal error".into())));
+        let (event, delay) = poller.digest(station, result, config::now_secs());
+        wait = delay;
+        let Some(event) = event else { continue };
+        let track = match &event {
+            AppEvent::NowPlaying(np) => Some(np.clone()),
+            _ => None,
+        };
+        events.send(event);
+        if let Some(np) = track {
+            send_cover(np, events.clone());
+        }
+    }
+}
+
+/// What the poller remembers from one poll to the next.
+#[derive(Default)]
+struct Poller {
+    /// Track being displayed.
+    current: Option<TrackKey>,
+    /// Failed polls in a row.
+    failures: u32,
+}
+
+impl Poller {
+    /// Turns the result of a poll into what the UI needs to know, if anything,
+    /// and the delay before the next one.
+    fn digest(
+        &mut self,
+        station_index: usize,
+        result: LiveResult,
+        now: i64,
+    ) -> (Option<AppEvent>, Duration) {
+        match result {
+            Ok(Some((np, end))) => {
+                self.failures = 0;
+                let key = np.dedup_key();
+                let is_new = self.current.as_ref() != Some(&key);
+                self.current = Some(key);
+                (
+                    is_new.then_some(AppEvent::NowPlaying(np)),
+                    poll_delay(end, now),
+                )
+            }
+            Ok(None) => {
+                *self = Poller::default();
+                (
+                    Some(AppEvent::MetadataCleared { station_index }),
+                    FALLBACK_POLL,
+                )
+            }
+            Err(e @ (LiveError::Unauthorized(_) | LiveError::Graphql(_))) => {
+                log!("metadata: {e}");
+                *self = Poller::default();
+                let unauthorized = matches!(e, LiveError::Unauthorized(_));
+                (
+                    Some(AppEvent::ApiError {
+                        station_index,
+                        unauthorized,
+                    }),
+                    API_ERROR_POLL,
+                )
+            }
+            Err(e) => {
+                log!("metadata: {e}");
+                self.failures += 1;
+                if self.failures == 1 && self.current.is_some() {
+                    // Probably a blip: keep the track on display.
+                    return (None, FIRST_RETRY);
+                }
+                // The track is probably over by now, and "Loading…" must not
+                // stay there forever either.
+                self.current = None;
+                let delay = if self.failures == 1 {
+                    FIRST_RETRY
+                } else {
+                    FALLBACK_POLL
+                };
+                (Some(AppEvent::MetadataCleared { station_index }), delay)
+            }
+        }
+    }
+}
+
+/// Fetches the cover of a track in the background: Radio France's own if known,
+/// else iTunes'.
+fn send_cover(np: NowPlaying, events: EventSender) {
+    let spawned = std::thread::Builder::new()
+        .name("cover".into())
+        .spawn(move || {
+            let jpeg = np
+                .cover_url
+                .as_deref()
+                .and_then(fetch_bytes)
+                .or_else(|| fetch_cover(&np.artist, &np.title));
+            if let Some(jpeg) = jpeg {
+                events.send(AppEvent::Cover {
+                    station_index: np.station_index,
+                    key: np.dedup_key(),
+                    jpeg,
+                });
+            }
+        });
+    if let Err(e) = spawned {
+        log!("metadata: cannot fetch the cover: {e}");
     }
 }
 
@@ -180,13 +239,6 @@ fn poll_delay(end: Option<i64>, now: i64) -> Duration {
         }
         _ => FALLBACK_POLL,
     }
-}
-
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 #[derive(Deserialize)]
@@ -279,6 +331,9 @@ fn http() -> &'static ureq::Agent {
         ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(8)))
             .timeout_global(Some(Duration::from_secs(15)))
+            // With one request per track there is nothing to gain from keeping
+            // connections, and one that died during sleep would be reused.
+            .max_idle_connections(0)
             .user_agent(crate::USER_AGENT)
             .build()
             .new_agent()
@@ -347,7 +402,7 @@ fn fetch_live(station: usize) -> LiveResult {
         match fetch_livemeta(id, station) {
             Ok(r) => return Ok(r),
             Err(e) if token.is_empty() => return Err(e),
-            Err(e) => eprintln!(
+            Err(e) => log!(
                 "metadata: livemeta ({}): {e} — falling back to GraphQL",
                 STATIONS[station].name
             ),
@@ -445,6 +500,80 @@ mod tests {
             Duration::from_secs(10) + END_MARGIN
         );
         assert_eq!(poll_delay(Some(1000 + 36_000), 1000), MAX_WAIT);
+    }
+
+    /// What the UI is told after a poll, and the delay before the next one.
+    fn digest(poller: &mut Poller, result: LiveResult) -> (String, Duration) {
+        let (event, delay) = poller.digest(3, result, 1000);
+        let event = match event {
+            None => "nothing".into(),
+            Some(AppEvent::NowPlaying(np)) => np.title,
+            Some(AppEvent::MetadataCleared { station_index: 3 }) => "cleared".into(),
+            Some(e) => format!("{e:?}"),
+        };
+        (event, delay)
+    }
+
+    fn track(title: &str, end: i64) -> LiveResult {
+        let np = NowPlaying {
+            title: title.into(),
+            ..NowPlaying::default()
+        };
+        Ok(Some((np, Some(end))))
+    }
+
+    fn network_error() -> LiveResult {
+        Err(LiveError::Other("unreachable".into()))
+    }
+
+    #[test]
+    fn a_track_is_announced_once() {
+        let mut poller = Poller::default();
+        let until_end = Duration::from_secs(60) + END_MARGIN;
+        assert_eq!(
+            digest(&mut poller, track("A", 1060)),
+            ("A".into(), until_end)
+        );
+        // Longer than announced: polled again, and still the same.
+        assert_eq!(
+            digest(&mut poller, track("A", 990)),
+            ("nothing".into(), FALLBACK_POLL)
+        );
+        assert_eq!(digest(&mut poller, track("B", 1060)).0, "B");
+        assert_eq!(digest(&mut poller, Ok(None)).0, "cleared");
+        assert_eq!(digest(&mut poller, track("B", 1060)).0, "B");
+    }
+
+    #[test]
+    fn network_errors_never_leave_a_stale_track() {
+        let mut poller = Poller::default();
+        // Nothing to show yet: "Loading…" must not stay.
+        assert_eq!(
+            digest(&mut poller, network_error()),
+            ("cleared".into(), FIRST_RETRY)
+        );
+        assert_eq!(digest(&mut poller, track("A", 1060)).0, "A");
+        // A mere blip goes unnoticed…
+        assert_eq!(
+            digest(&mut poller, network_error()),
+            ("nothing".into(), FIRST_RETRY)
+        );
+        assert_eq!(digest(&mut poller, track("A", 1060)).0, "nothing");
+        // … but an outage doesn't, and the track comes back after it.
+        assert_eq!(digest(&mut poller, network_error()).0, "nothing");
+        assert_eq!(
+            digest(&mut poller, network_error()),
+            ("cleared".into(), FALLBACK_POLL)
+        );
+        assert_eq!(digest(&mut poller, track("A", 1060)).0, "A");
+    }
+
+    #[test]
+    fn a_rejected_key_is_reported_and_not_hammered() {
+        let mut poller = Poller::default();
+        let (event, delay) = digest(&mut poller, Err(LiveError::Unauthorized(401)));
+        assert_eq!(event, "ApiError { station_index: 3, unauthorized: true }");
+        assert_eq!(delay, API_ERROR_POLL);
     }
 
     #[test]
